@@ -69,6 +69,28 @@ def test_grad_mode_rejected():
 
 
 @cuda
+@pytest.mark.parametrize("resident,n_slots", [(0, 2), (2, 2), (0, 1)])
+def test_int8_close_and_smaller(resident, n_slots):
+    torch.manual_seed(0)
+    ref = Tiny(d=128, n=6).to(torch.bfloat16)
+    ids = torch.randint(0, 100, (5, 17))
+    gpu = copy.deepcopy(ref).cuda()
+    with torch.no_grad():
+        want = gpu(ids.cuda()).float()
+    m = stream_model(copy.deepcopy(ref), "cuda", resident_layers=resident, n_slots=n_slots, quant="int8")
+    with torch.no_grad():
+        for _ in range(2):  # repeated calls reuse slots and scratch correctly
+            got = m(ids.cuda()).float()
+    # int8 per-row quantization: close to the bf16 reference, not exact
+    assert (got - want).abs().max() < 0.5 * want.abs().max() + 1e-3
+    assert torch.corrcoef(torch.stack([got.flatten(), want.flatten()]))[0, 1] > 0.99
+    st = m.estafet.stats()
+    assert st.quant == "int8"
+    bf16 = stream_model(copy.deepcopy(ref), "cuda", resident_layers=resident, n_slots=n_slots).estafet.stats()
+    assert st.cpu_bytes < 0.65 * bf16.cpu_bytes  # roughly half the RAM and PCIe traffic per layer
+
+
+@cuda
 def test_auto_resident():
     m = stream_model(Tiny().to(torch.bfloat16), "cuda", resident_layers="auto", reserve_gb=0.5)
     assert m.estafet.stats().layers_resident == 6 - 2  # everything fits except the two slots
