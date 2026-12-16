@@ -47,6 +47,10 @@ Workload: 17 text windows of about 100 words.
 | 4-bit quantized, fully on GPU | 8 | 1.17 s | 3.2 GB | NF4 |
 | synchronous CPU offload (accelerate `device_map="auto"`) | 1 | 7.38 s | 6.3 GB | bf16 |
 
+Two 7B causal LMs at once (Falcon-7B and Falcon-7B-Instruct, 2 × 14 GB bf16, all 64 layers
+streamed, batch 4) on the same 8 GB card: 6 sequences of up to 512 tokens in 6.5 s with
+3.7 GB peak VRAM, about 8.6 GB/s of weights moved.
+
 Scores from estafet match the bf16 reference. The 4-bit model shifted some scores by up to
 0.16 on a 0–1 scale.
 
