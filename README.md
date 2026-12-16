@@ -1,0 +1,87 @@
+# estafet
+
+Run models that do not fit in VRAM. **Weights stay in CPU RAM, all compute stays on the GPU.**
+
+*Estafet* is Indonesian for a relay race. The library passes each layer's weights from RAM to
+the GPU like a baton, and the next runner is already waiting: while the GPU computes layer
+*i*, layer *i+1* is copied over PCIe on a separate CUDA stream.
+
+```python
+import torch
+from transformers import AutoModelForSequenceClassification
+from estafet import stream_model
+
+model = AutoModelForSequenceClassification.from_pretrained(model_id, dtype=torch.bfloat16, device_map="cpu")
+model = stream_model(model, "cuda", resident_layers="auto")   # fill free VRAM, stream the rest
+
+with torch.no_grad():
+    logits = model(**batch).logits                            # big batches amortize the transfer
+```
+
+## How it works
+
+- **Pinned flat buffers.** Each streamed layer's parameters are packed into one contiguous,
+  page-locked CPU tensor. One `copy_` per layer reaches full PCIe bandwidth.
+- **Ring of GPU slots with prefetch.** Two slots (configurable) hold the layers about to run.
+  Copies run on their own CUDA stream and are ordered with events, so a slot is never
+  overwritten while a layer still computes on it.
+- **Hooks, not rewrites.** Forward pre/post hooks swap the storage of a layer's parameters
+  between its CPU buffer and a GPU slot. The model's own forward code is unchanged, so any
+  architecture that keeps its blocks in an `nn.ModuleList` works, custom heads included.
+- **Resident layers.** `resident_layers=N` (or `"auto"`) keeps the first layers on the GPU
+  permanently and streams only the rest.
+- **Layer-major batching.** Each layer crosses PCIe once per forward call, however large the
+  batch. Scoring many sequences in one call makes streaming nearly free.
+
+## Benchmark
+
+RTX 3060 Ti (8 GB, PCIe 3.0 x16, 11.4 GB/s pinned host-to-device), 46 GB RAM.
+Model: a 4B-parameter sequence classifier (Qwen3 architecture, 8.0 GB in bf16).
+Workload: 17 text windows of about 100 words.
+
+| Method | Batch | Time | Peak VRAM | Weights |
+|---|---|---|---|---|
+| **estafet** | 17 | **0.91 s** | **1.9 GB** | bf16 |
+| estafet | 8 | 2.23 s | 1.5 GB | bf16 |
+| estafet | 4 | 3.69 s | 1.4 GB | bf16 |
+| 4-bit quantized, fully on GPU | 8 | 1.17 s | 3.2 GB | NF4 |
+| synchronous CPU offload (accelerate `device_map="auto"`) | 1 | 7.38 s | 6.3 GB | bf16 |
+
+Scores from estafet match the bf16 reference. The 4-bit model shifted some scores by up to
+0.16 on a 0–1 scale.
+
+## When it helps
+
+Good fit: classification, scoring, embeddings, reranking and prompt prefill, where one
+forward pass covers many tokens or many sequences.
+
+Poor fit: token-by-token generation. Every new token needs all weights to cross PCIe again,
+so decoding speed is bounded by `model size / PCIe bandwidth` (about 0.7 s per token for
+8 GB on PCIe 3.0).
+
+How large a model fits depends on free RAM: about 14B parameters in bf16 per 30 GB.
+
+## Limits
+
+- Inference only. Calls must run under `torch.no_grad()`; training is not supported.
+- One CUDA device. Each streamed layer must use a single dtype; cast the model first, e.g. bf16.
+- Layers must live in an `nn.ModuleList`, which is true for common Transformer implementations.
+
+## Roadmap
+
+- int8/4-bit storage in RAM with dequantization on the GPU, halving PCIe traffic
+- automatic batch sizing from free VRAM
+- prefill + cached decoding helpers
+
+## Install and test
+
+```bash
+pip install -e ".[test]"
+pytest -q
+```
+
+## License
+
+Apache License 2.0. See [LICENSE](LICENSE) and [NOTICE](NOTICE). Commercial use is allowed.
+Redistributions and derived works must keep the NOTICE file, which names the project
+"estafet", its author, and this repository.
